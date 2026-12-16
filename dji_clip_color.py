@@ -170,9 +170,17 @@ def gamma_from_mp4(data):
 
 def camera_model(metadata):
     for key in (DJI_MODEL_KEY, MODEL_KEY, DJI_MODEL_ATOM):
-        value = (metadata.get(key) or "").strip("\x00 \t\r\n")
-        if value and "\ufffd" not in value and not any(ord(c) < 32 for c in value):
+        value = _clean_text(metadata.get(key))
+        if value:
             return value
+    return None
+
+
+def _clean_text(value):
+    """Printable single-line text, or None (keeps probe columns intact)."""
+    value = (value or "").strip("\x00 \t\r\n")
+    if value and "\ufffd" not in value and not any(ord(c) < 32 for c in value):
+        return value
     return None
 
 
@@ -193,10 +201,12 @@ def color_label_from_file(path):
     data = _read_file_tail(path)
     if not data:
         return None
-    label = shot_color(data, path)
-    if label is None and not is_proxy_path(path):
-        label = djmd_info(path).get("label")
-    return label
+    if is_proxy_path(path):
+        return None
+    metadata = keys_from_mp4(data)
+    if GAMMA_KEY in metadata:
+        return normalize_gamma(metadata.get(GAMMA_KEY))
+    return djmd_info(path).get("label")
 
 
 def _coerce_version(version):
@@ -333,9 +343,11 @@ def process_clip(clip, project=None, resolve_version=None):
     label = normalize_gamma(metadata.get(GAMMA_KEY))
     model = camera_model(metadata)
     djmd = {}
-    if not label or not model:
+    gamma_present = GAMMA_KEY in metadata
+    if not gamma_present or not model:
         djmd = djmd_info(path)
-        label = label or djmd.get("label")
+        if not gamma_present:
+            label = djmd.get("label")
         model = model or djmd.get("model")
     camera_written = bool(model) and _set_metadata(clip, "Camera Type", model)
     color_written = False
@@ -346,6 +358,8 @@ def process_clip(clip, project=None, resolve_version=None):
         color_written = apply_stamp(clip, stamp_plan(label, resolve_version), project)
         if not color_written:
             details.append("Resolve refused color metadata write")
+    elif gamma_present:
+        details.append("com.dji.camera.ColorGammaSxS value not recognized")
     elif djmd.get("color_mode") is not None:
         details.append("djmd ColorMode %s not mapped" % djmd["color_mode"])
     else:
@@ -1142,13 +1156,11 @@ def _encoder_from_moov(moov):
     data_box = item and _child(moov, item.payload, item.end, "data")
     if not data_box or data_box.end - data_box.payload > 264:
         return None
-    value = _decode(moov[data_box.payload + 8:data_box.end].rstrip(b"\x00")).strip()
-    return value or None
+    return _clean_text(_decode(moov[data_box.payload + 8:data_box.end]))
 
 
 def _djmd_first_sample(fh, moov):
     """First sample (> 4 bytes) of the first `meta` track whose entry is djmd."""
-    fallback = None
     for trak in _children(moov, 0, len(moov)):
         if trak.type != "trak":
             continue
@@ -1164,10 +1176,6 @@ def _djmd_first_sample(fh, moov):
         entry = moov[stsd.payload + 12:stsd.payload + 16] if stsd else b""
         if entry == b"djmd":
             return _first_sample(fh, moov, stbl)
-        if fallback is None:
-            fallback = stbl
-    if fallback is not None:
-        return _first_sample(fh, moov, fallback)
     return None
 
 
@@ -1191,7 +1199,15 @@ def _first_sample(fh, moov, stbl):
         return None
     fixed = _u32(moov, stsz.payload + 4)
     count = _u32(moov, stsz.payload + 8)
-    for index in range(min(per_chunk, count)):
+    if fixed:
+        # Every sample has this size: the first one is the answer or nothing is.
+        if fixed <= 4 or count < 1:
+            return None
+        limit = 1
+    else:
+        # Never walk past the entries the stsz box actually holds.
+        limit = min(per_chunk, count, max(0, (stsz.end - (stsz.payload + 12)) // 4))
+    for index in range(limit):
         size = fixed or _u32(moov, stsz.payload + 12 + index * 4)
         if size > 4:
             if size > DJMD_MAX_SAMPLE_BYTES:
@@ -1219,13 +1235,25 @@ def _pb_varint(data, offset):
 
 
 def _pb_field(message, wanted):
-    """First occurrence of a protobuf field: int (varint) or bytes."""
-    if not message:
+    """First occurrence of a protobuf field: int (varint) or bytes.
+
+    None when the field is absent or the message does not parse.
+    """
+    fields = _pb_fields(message)
+    if fields is None:
         return None
+    return fields.get(wanted)
+
+
+def _pb_fields(message):
+    """First occurrence of every field, or None if the message is malformed."""
+    if message is None:
+        return None
+    fields = {}
     offset = 0
     while offset < len(message):
         key, offset = _pb_varint(message, offset)
-        if key is None:
+        if key is None or key >> 3 == 0:
             return None
         wire = key & 7
         if wire == 0:
@@ -1246,9 +1274,8 @@ def _pb_field(message, wanted):
             offset += length
         else:
             return None
-        if key >> 3 == wanted:
-            return value
-    return None
+        fields.setdefault(key >> 3, value)
+    return fields
 
 
 def _pb_bytes(message, field):
@@ -1266,19 +1293,24 @@ def _djmd_parse(sample):
         return info
     info["proto"] = _decode(proto)
     product = _pb_bytes(header, 10)
-    if product:
-        name = _decode(product).strip("\x00 ")
-        if name and "�" not in name:
-            info["model"] = name
+    name = _clean_text(_decode(product)) if product else None
+    if name:
+        info["model"] = name
     field = DJMD_COLOR_MODE_FIELD.get(info["proto"])
     if not field:
         return info
     mode_message = _pb_bytes(_pb_bytes(sample, 2), field)
     if mode_message is None:
         return info
-    # proto3: a ColorMode message without its field is the default, 0 (Normal).
-    value = _pb_field(mode_message, 1)
-    info["color_mode"] = value if isinstance(value, int) else 0
+    # proto3: a valid ColorMode message without its field is the default,
+    # 0 (Normal). A malformed message or a non-varint value stays unknown.
+    mode_fields = _pb_fields(mode_message)
+    if mode_fields is None:
+        return info
+    value = mode_fields.get(1, 0)
+    if not isinstance(value, int):
+        return info
+    info["color_mode"] = value
     info["label"] = DJMD_COLOR_MODES.get(info["color_mode"])
     return info
 
@@ -1300,17 +1332,22 @@ def _cli_or_script():
             label = normalize_gamma(metadata.get(GAMMA_KEY))
             model = camera_model(metadata)
             source = "ColorGammaSxS" if label else None
-            if not is_proxy_path(path) and (not label or not model):
+            gamma_present = GAMMA_KEY in metadata
+            if gamma_present and not label:
+                source = "ColorGammaSxS value not recognized"
+            if not is_proxy_path(path) and (not gamma_present or not model):
                 djmd = djmd_info(path)
-                if not label and djmd.get("label"):
+                if not gamma_present and djmd.get("label"):
                     label = djmd["label"]
                     source = "djmd ColorMode %d" % djmd["color_mode"]
-                elif not label and djmd.get("color_mode") is not None:
+                elif not gamma_present and djmd.get("color_mode") is not None:
                     source = "djmd ColorMode %d not mapped" % djmd["color_mode"]
                 model = model or djmd.get("model")
+            if not label:
+                label = "unrecognized ColorGammaSxS" if gamma_present else "no ColorGammaSxS, no djmd ColorMode"
             print("%s\t%s\t%s\t%s" % (
                 path,
-                label or "no ColorGammaSxS, no djmd ColorMode",
+                label,
                 model or "no camera model",
                 source or "-",
             ))
