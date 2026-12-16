@@ -1,7 +1,9 @@
 """Read DJI shot color and source camera metadata Resolve does not import.
 
 DJI writes Rec.709 in colr/nclx even for D-Log / D-Log2. The real profile is
-QuickTime Keys ``com.dji.camera.ColorGammaSxS`` in the moov tail.
+QuickTime Keys ``com.dji.camera.ColorGammaSxS`` in the moov tail. Cameras
+without that key (Osmo Nano, Osmo 360, Osmo Action 6) are read from ColorMode
+in the DJI metadata track (djmd) instead.
 
 Parser ported from OpenPocketCine ``ClipColorProfile`` (Apache-2.0):
 https://github.com/erik-sutton95/OpenPocketCine
@@ -20,6 +22,30 @@ DJI_MODEL_KEY = "com.dji.camera.CameraModel"
 DJI_MODEL_ATOM = "\xa9mdl"
 FILE_TAIL_BYTES = 2 * 1024 * 1024
 METADATA_KEY = "DJI Color"
+
+# Cameras that never write ColorGammaSxS (Osmo Nano, Osmo 360, Osmo Action 6)
+# still record the shot color as ColorMode, a protobuf enum in the stream
+# metadata of the first sample of the DJI metadata track (`djmd`, handler
+# `meta`). Layout from ActionFootagePlayer `dji_color.lua` / vs-gyroflow
+# `probe.rs`; checked on Osmo Nano and Osmo 360 originals (D-Log M = 19,
+# Normal = message present without its field).
+# proto file name -> field of ColorMode in StreamMeta (other models use that
+# field number for something else, so only listed schemas are read).
+DJMD_COLOR_MODE_FIELD = {
+    "dvtm_ow001.proto": 4,  # Osmo Nano
+    "dvtm_oq101.proto": 4,  # Osmo 360
+    "dvtm_ac206.proto": 4,  # Osmo Action 6
+}
+DJMD_COLOR_MODES = {
+    0: "Rec.709",
+    2: "D-Log",
+    9: "Rec.2100 HLG",
+    19: "D-Log M",
+    22: "D-Log2",
+}
+DJMD_MAX_MOOV_BYTES = 64 * 1024 * 1024
+DJMD_MAX_SAMPLE_BYTES = 4 * 1024 * 1024
+ENCODER_ATOM = "\xa9too"
 
 # Resolve clip colors for log / HDR so mixed bins are visible at a glance.
 # D-Log2 (warm) vs D-Log (cool) are opposite ends of Resolve's palette.
@@ -167,7 +193,10 @@ def color_label_from_file(path):
     data = _read_file_tail(path)
     if not data:
         return None
-    return shot_color(data, path)
+    label = shot_color(data, path)
+    if label is None and not is_proxy_path(path):
+        label = djmd_info(path).get("label")
+    return label
 
 
 def _coerce_version(version):
@@ -303,6 +332,11 @@ def process_clip(clip, project=None, resolve_version=None):
     metadata = keys_from_mp4(_read_file_tail(path) or b"")
     label = normalize_gamma(metadata.get(GAMMA_KEY))
     model = camera_model(metadata)
+    djmd = {}
+    if not label or not model:
+        djmd = djmd_info(path)
+        label = label or djmd.get("label")
+        model = model or djmd.get("model")
     camera_written = bool(model) and _set_metadata(clip, "Camera Type", model)
     color_written = False
     details = []
@@ -312,8 +346,10 @@ def process_clip(clip, project=None, resolve_version=None):
         color_written = apply_stamp(clip, stamp_plan(label, resolve_version), project)
         if not color_written:
             details.append("Resolve refused color metadata write")
+    elif djmd.get("color_mode") is not None:
+        details.append("djmd ColorMode %s not mapped" % djmd["color_mode"])
     else:
-        details.append("no com.dji.camera.ColorGammaSxS in the moov tail")
+        details.append("no com.dji.camera.ColorGammaSxS in the moov tail, no djmd ColorMode")
     if camera_written or color_written:
         return ClipResult(name, path, label if color_written else None, "stamped", "; ".join(details) or label)
     return ClipResult(name, path, label, "skipped", "; ".join(details))
@@ -1022,6 +1058,231 @@ def _parse_trailing_keys_ilst(data, found):
         end = index
 
 
+def djmd_info(path):
+    """Shot color and camera model from the DJI metadata track (djmd).
+
+    Returns a dict with any of: ``proto``, ``color_mode`` (raw enum),
+    ``label`` (normalized), ``model``. Empty when the file has no readable
+    djmd track. Reads only the moov box and one sample (seeks, no mdat scan).
+    """
+    info = {}
+    try:
+        with open(path, "rb") as fh:
+            moov = _read_moov(fh)
+            if moov is None:
+                return info
+            encoder = _encoder_from_moov(moov)
+            sample = _djmd_first_sample(fh, moov)
+    except (OSError, struct.error, ValueError):
+        return info
+    if sample:
+        info.update(_djmd_parse(sample))
+    if not info.get("model") and encoder and info.get("proto"):
+        info["model"] = encoder
+    return info
+
+
+def _read_moov(fh):
+    fh.seek(0, 2)
+    size = fh.tell()
+    offset = 0
+    while offset + 8 <= size:
+        fh.seek(offset)
+        head = fh.read(16)
+        if len(head) < 8:
+            return None
+        box_size = _u32(head, 0)
+        header = 8
+        if box_size == 1:
+            if len(head) < 16:
+                return None
+            box_size = _u64(head, 8)
+            header = 16
+        elif box_size == 0:
+            box_size = size - offset
+        if box_size < header:
+            return None
+        if head[4:8] == b"moov":
+            if box_size > DJMD_MAX_MOOV_BYTES:
+                return None
+            fh.seek(offset + header)
+            payload = fh.read(box_size - header)
+            return payload if len(payload) == box_size - header else None
+        offset += box_size
+    return None
+
+
+def _children(data, start, end):
+    offset = start
+    while offset + 8 <= end:
+        box = _next_box(data, offset, end)
+        if box is None:
+            return
+        yield box
+        offset = box.end
+
+
+def _child(data, start, end, type_name):
+    for box in _children(data, start, end):
+        if box.type == type_name:
+            return box
+    return None
+
+
+def _encoder_from_moov(moov):
+    udta = _child(moov, 0, len(moov), "udta")
+    meta = udta and _child(moov, udta.payload, udta.end, "meta")
+    if not meta:
+        return None
+    start = meta.payload + 4 if moov[meta.payload:meta.payload + 4] == b"\x00\x00\x00\x00" else meta.payload
+    ilst = _child(moov, start, meta.end, "ilst")
+    if not ilst:
+        return None
+    item = _child(moov, ilst.payload, ilst.end, ENCODER_ATOM)
+    data_box = item and _child(moov, item.payload, item.end, "data")
+    if not data_box or data_box.end - data_box.payload > 264:
+        return None
+    value = _decode(moov[data_box.payload + 8:data_box.end].rstrip(b"\x00")).strip()
+    return value or None
+
+
+def _djmd_first_sample(fh, moov):
+    """First sample (> 4 bytes) of the first `meta` track whose entry is djmd."""
+    fallback = None
+    for trak in _children(moov, 0, len(moov)):
+        if trak.type != "trak":
+            continue
+        mdia = _child(moov, trak.payload, trak.end, "mdia")
+        hdlr = mdia and _child(moov, mdia.payload, mdia.end, "hdlr")
+        if not hdlr or moov[hdlr.payload + 8:hdlr.payload + 12] != b"meta":
+            continue
+        minf = _child(moov, mdia.payload, mdia.end, "minf")
+        stbl = minf and _child(moov, minf.payload, minf.end, "stbl")
+        if not stbl:
+            continue
+        stsd = _child(moov, stbl.payload, stbl.end, "stsd")
+        entry = moov[stsd.payload + 12:stsd.payload + 16] if stsd else b""
+        if entry == b"djmd":
+            return _first_sample(fh, moov, stbl)
+        if fallback is None:
+            fallback = stbl
+    if fallback is not None:
+        return _first_sample(fh, moov, fallback)
+    return None
+
+
+def _first_sample(fh, moov, stbl):
+    stco = _child(moov, stbl.payload, stbl.end, "stco")
+    if stco is not None:
+        if _u32(moov, stco.payload + 4) < 1:
+            return None
+        offset = _u32(moov, stco.payload + 8)
+    else:
+        co64 = _child(moov, stbl.payload, stbl.end, "co64")
+        if co64 is None or _u32(moov, co64.payload + 4) < 1:
+            return None
+        offset = _u64(moov, co64.payload + 8)
+    per_chunk = 1
+    stsc = _child(moov, stbl.payload, stbl.end, "stsc")
+    if stsc is not None and _u32(moov, stsc.payload + 4) >= 1:
+        per_chunk = _u32(moov, stsc.payload + 12) or 1
+    stsz = _child(moov, stbl.payload, stbl.end, "stsz")
+    if stsz is None:
+        return None
+    fixed = _u32(moov, stsz.payload + 4)
+    count = _u32(moov, stsz.payload + 8)
+    for index in range(min(per_chunk, count)):
+        size = fixed or _u32(moov, stsz.payload + 12 + index * 4)
+        if size > 4:
+            if size > DJMD_MAX_SAMPLE_BYTES:
+                return None
+            fh.seek(offset)
+            sample = fh.read(size)
+            return sample if len(sample) == size else None
+        offset += size
+    return None
+
+
+def _pb_varint(data, offset):
+    value = 0
+    shift = 0
+    while offset < len(data):
+        byte = data[offset] if isinstance(data[offset], int) else ord(data[offset])
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, offset
+        shift += 7
+        if shift > 63:
+            return None, offset
+    return None, offset
+
+
+def _pb_field(message, wanted):
+    """First occurrence of a protobuf field: int (varint) or bytes."""
+    if not message:
+        return None
+    offset = 0
+    while offset < len(message):
+        key, offset = _pb_varint(message, offset)
+        if key is None:
+            return None
+        wire = key & 7
+        if wire == 0:
+            value, offset = _pb_varint(message, offset)
+            if value is None:
+                return None
+        elif wire in (1, 5):
+            length = 8 if wire == 1 else 4
+            if offset + length > len(message):
+                return None
+            value = message[offset:offset + length]
+            offset += length
+        elif wire == 2:
+            length, offset = _pb_varint(message, offset)
+            if length is None or offset + length > len(message):
+                return None
+            value = message[offset:offset + length]
+            offset += length
+        else:
+            return None
+        if key >> 3 == wanted:
+            return value
+    return None
+
+
+def _pb_bytes(message, field):
+    value = _pb_field(message, field)
+    return value if isinstance(value, bytes) else None
+
+
+def _djmd_parse(sample):
+    # ProductMeta { clip_meta = 1 { clip_meta_header = 1 { proto_file_name = 1,
+    # ..., product_name = 10 } }, stream_meta = 2 { ..., ColorMode = N { 1 } } }
+    info = {}
+    header = _pb_bytes(_pb_bytes(sample, 1), 1)
+    proto = _pb_bytes(header, 1)
+    if not proto:
+        return info
+    info["proto"] = _decode(proto)
+    product = _pb_bytes(header, 10)
+    if product:
+        name = _decode(product).strip("\x00 ")
+        if name and "�" not in name:
+            info["model"] = name
+    field = DJMD_COLOR_MODE_FIELD.get(info["proto"])
+    if not field:
+        return info
+    mode_message = _pb_bytes(_pb_bytes(sample, 2), field)
+    if mode_message is None:
+        return info
+    # proto3: a ColorMode message without its field is the default, 0 (Normal).
+    value = _pb_field(mode_message, 1)
+    info["color_mode"] = value if isinstance(value, int) else 0
+    info["label"] = DJMD_COLOR_MODES.get(info["color_mode"])
+    return info
+
+
 def _cli_or_script():
     resolve = globals().get("resolve")
     if resolve is not None:
@@ -1038,8 +1299,20 @@ def _cli_or_script():
             metadata = {} if is_proxy_path(path) else keys_from_mp4(_read_file_tail(path) or b"")
             label = normalize_gamma(metadata.get(GAMMA_KEY))
             model = camera_model(metadata)
-            print("%s\t%s\t%s" % (
-                path, label or "no ColorGammaSxS", model or "no camera model"
+            source = "ColorGammaSxS" if label else None
+            if not is_proxy_path(path) and (not label or not model):
+                djmd = djmd_info(path)
+                if not label and djmd.get("label"):
+                    label = djmd["label"]
+                    source = "djmd ColorMode %d" % djmd["color_mode"]
+                elif not label and djmd.get("color_mode") is not None:
+                    source = "djmd ColorMode %d not mapped" % djmd["color_mode"]
+                model = model or djmd.get("model")
+            print("%s\t%s\t%s\t%s" % (
+                path,
+                label or "no ColorGammaSxS, no djmd ColorMode",
+                model or "no camera model",
+                source or "-",
             ))
         return
     print("Install: copy this file to Resolve's Fusion/Scripts/Utility")
