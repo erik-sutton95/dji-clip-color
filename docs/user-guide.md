@@ -67,6 +67,11 @@ or HLG. Camera metadata can still be imported when present. Pocket 4 / 4P origin
 (notes only), so a successful Rec.709 stamp can still look like nothing if
 Color Space Notes is hidden.
 
+**Osmo Nano, Osmo 360 and Osmo Action 6** originals do not include it either.
+For them the script falls back to `ColorMode` in the DJI metadata track
+(`djmd`), so D-Log M and Rec.709 are still stamped. Resolve cannot import
+Osmo 360 `.OSV` files: probe those from a terminal instead.
+
 ## Show D-Log / D-Log2 in the Media Pool list
 
 Clip color (orange / navy) is enough to spot log at a glance. For the actual
@@ -134,7 +139,7 @@ thumbnail size.
 | --- | --- |
 | proxy sidecar | Import the original `.MP4` / `.MOV`, not the LRF/XRF |
 | file not found | Relink the media; the script reads the file on disk |
-| no ColorGammaSxS | The file has no `com.dji.camera.ColorGammaSxS` Keys field. Use the camera original, not a Mimo “share” export. **Osmo Pocket 3** originals never write this field (D-Log M / Rec.709 / HLG included) — Pocket 4 / 4P do. Probe with `python3 dji_clip_color.py clip.MP4`. |
+| no ColorGammaSxS, no djmd ColorMode | The file has no `com.dji.camera.ColorGammaSxS` Keys field and no ColorMode the script can read in a `djmd` track. Use the camera original, not a Mimo “share” export. **Osmo Pocket 3** originals never write this field (D-Log M / Rec.709 / HLG included) — Pocket 4 / 4P do. Probe with `python3 dji_clip_color.py clip.MP4`. |
 | Select clips… | Highlight clips in the Media Pool, then run the script again |
 
 ## Input Color Space / Gamma
@@ -253,12 +258,14 @@ python3 dji_clip_color.py "/path/to/clip.MP4"
 ```
 
 ```
-clip.MP4    D-Log2    Osmo Pocket 4
+clip.MP4    D-Log2    Osmo Pocket 4    ColorGammaSxS
+DJI_0003_D.MP4    D-Log M    DJI Osmo Nano    djmd ColorMode 19
 ```
 
 The second column is the same tag ExifTool prints as
-`Keys:DjiCameraColorGammaSxS`. The third is the camera model, or
-`no camera model` when unavailable.
+`Keys:DjiCameraColorGammaSxS`, or the profile read from the `djmd` track. The
+third is the camera model, or `no camera model` when unavailable. The fourth
+says where the profile came from.
 
 ---
 

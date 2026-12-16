@@ -75,6 +75,16 @@ original `.MP4` takes (D-Log M, Rec.709, HLG). Color tagging is skipped
 gets a clip color — only Color Space Notes — so a 4P Rec.709 stamp can
 still look empty if that column is off.
 
+**Osmo Nano, Osmo 360, Osmo Action 6:** these cameras do not write that Keys
+field either, but they record the shot color as `ColorMode` in the stream
+metadata of their DJI metadata track (`djmd`). When `ColorGammaSxS` is missing,
+the script reads that instead (D-Log M = 19; Normal = the message without its
+value, tagged Rec.709) and takes the camera model from the same track or the
+`©too` encoder atom. Only the `dvtm_ow001` (Nano), `dvtm_oq101` (360) and
+`dvtm_ac206` (Action 6) schemas are read; other models use that field for
+something else. Resolve does not import Osmo 360 `.OSV` files, so for those the
+probe below is the only way to read the profile.
+
 ## Input Color Space / Gamma
 
 The script sets **Input Color Space** (and Input Gamma where Resolve has one)
@@ -110,7 +120,8 @@ python3 dji_clip_color.py clip.MP4
 ```
 
 The probe prints the color profile and camera model, or states which metadata
-is missing. Camera models are read directly from DJI `©mdl` UserData and
+is missing, then where the profile came from (`ColorGammaSxS` or
+`djmd ColorMode N`). Camera models are read directly from DJI `©mdl` UserData and
 `com.dji.camera.CameraModel` / `com.apple.quicktime.model` Keys metadata in the file’s last 2 MiB. No
 MediaInfo or ExifTool installation is required. Missing camera metadata leaves
 any existing Camera Type unchanged; present metadata replaces it.
